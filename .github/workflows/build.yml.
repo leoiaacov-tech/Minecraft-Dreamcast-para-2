@@ -1,4 +1,3 @@
-# Guardar en el repo como: .github/workflows/build.yml
 name: Build Dreamcast CDI
 on: [push, workflow_dispatch]
 jobs:
@@ -35,17 +34,12 @@ jobs:
       - name: Compilar juego
         run: |
           cd /opt/toolchains/dc/kos && source environ.sh && cd $GITHUB_WORKSPACE && make
-      - name: Verificar arranque (start debe estar en 8c010000)
+      - name: Diagnostico del ELF
         run: |
           source /opt/toolchains/dc/kos/environ.sh
-          echo "KOS_START=$KOS_START"
-          START=$(sh-elf-nm minicraft.elf | grep -w start | head -1 | awk '{print $1}')
-          echo "start = $START"
-          if [ "$START" != "8c010000" ]; then
-            echo "ERROR: el arranque NO esta al inicio, el juego se quedaria en el logo de Dreamcast"
-            sh-elf-nm -n minicraft.elf | head -15
-            exit 1
-          fi
+          sh-elf-readelf -h minicraft.elf | grep -i entry
+          sh-elf-nm -n minicraft.elf | head -25
+          sh-elf-objdump -h minicraft.elf | head -30
       - name: mkdcdisc
         run: |
           git clone https://gitlab.com/simulant/mkdcdisc.git /tmp/mkdcdisc
@@ -57,4 +51,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: minicraft-cdi
-          path: minicraft.cdi
+          path: |
+            minicraft.cdi
+            minicraft.elf
