@@ -7,50 +7,38 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/cache@v4
-        id: tc
         with:
           path: /opt/toolchains/dc
-          key: kos-toolchain-v1
+          key: kos-toolchain-v2
       - name: Dependencias
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential texinfo libjpeg-dev libpng-dev libisofs-dev meson ninja-build git wget python3 libelf-dev
+          sudo apt-get install -y build-essential texinfo libjpeg-dev libpng-dev libisofs-dev meson ninja-build git wget curl patch bison flex gettext libgmp-dev libmpfr-dev libmpc-dev python3 libelf-dev
       - name: KallistiOS + toolchain
         run: |
           sudo mkdir -p /opt/toolchains/dc && sudo chown $USER /opt/toolchains/dc
           [ -d /opt/toolchains/dc/kos ] || git clone --depth 1 https://github.com/KallistiOS/KallistiOS.git /opt/toolchains/dc/kos
-          cd /opt/toolchains/dc/kos/utils/dc-chain
-          if [ ! -d /opt/toolchains/dc/sh-elf ]; then
-            cp config.mk.stable.sample config.mk
-            sed -i 's#^toolchains_base.*#toolchains_base=/opt/toolchains/dc#' config.mk
-            make -j$(nproc)
+          cd /opt/toolchains/dc/kos/utils/kos-chain
+          if [ ! -d /opt/toolchains/dc/sh-elf/bin ]; then
+            cp Makefile.dreamcast.cfg Makefile.cfg
+            make
           fi
-          cd ../..
+          cd /opt/toolchains/dc/kos
           cp doc/environ.sh.sample environ.sh
-          sed -i 's#^export KOS_BASE.*#export KOS_BASE=/opt/toolchains/dc/kos#' environ.sh
       - name: Compilar KOS
         run: |
           cd /opt/toolchains/dc/kos && source environ.sh && make -j$(nproc)
       - name: Compilar juego
         run: |
           cd /opt/toolchains/dc/kos && source environ.sh && cd $GITHUB_WORKSPACE && make
-      - name: Diagnostico del ELF
-        run: |
-          source /opt/toolchains/dc/kos/environ.sh
-          sh-elf-readelf -h minicraft.elf | grep -i entry
-          sh-elf-nm -n minicraft.elf | head -25
-          sh-elf-objdump -h minicraft.elf | head -30
       - name: mkdcdisc
         run: |
           git clone https://gitlab.com/simulant/mkdcdisc.git /tmp/mkdcdisc
           cd /tmp/mkdcdisc && meson setup builddir && meson compile -C builddir
       - name: Crear CDI
         run: |
-          source /opt/toolchains/dc/kos/environ.sh
           /tmp/mkdcdisc/builddir/mkdcdisc -e minicraft.elf -o minicraft.cdi -n "MINICRAFT"
       - uses: actions/upload-artifact@v4
         with:
           name: minicraft-cdi
-          path: |
-            minicraft.cdi
-            minicraft.elf
+          path: minicraft.cdi
