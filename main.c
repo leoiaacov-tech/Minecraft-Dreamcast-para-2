@@ -1,7 +1,5 @@
-/* MiniCraft DC - juego de bloques para Dreamcast (KallistiOS)
+/* MiniCraft DC - juego tipo Minecraft para Dreamcast (KallistiOS)
    Creativo / Survival, 1-2 jugadores (pantalla dividida).
-   ETAPA 1: mundo infinito por chunks de 16x16 (se generan y se descargan
-   segun donde esten los jugadores; maximo 1 chunk generado por cuadro).
    Controles (mando Dreamcast; en la Game Stick el mando se mapea a este):
    Stick = mover | Cruceta = mirar | A = saltar (creativo: doble toque = volar)
    X = romper / golpear | B = colocar | L / R = bloque anterior / siguiente
@@ -14,14 +12,12 @@
 
 KOS_INIT_FLAGS(INIT_DEFAULT);
 
-#define CS 16            /* tamano del chunk en X y Z */
-#define WY 32            /* altura del mundo */
+#define WX 96
+#define WY 32
+#define WZ 96
 #define SEA 9
 #define NEAR 0.15f
 #define PI 3.14159265f
-#define LOADR 2          /* chunks que se cargan alrededor de cada jugador */
-#define UNLR 3           /* mas lejos que esto se descarga */
-#define EMAX 30000       /* cambios de bloques recordados al descargar chunks */
 
 enum { AIR, GRASS, DIRT, STONE, COBBLE, SAND, SANDSTONE, LOG, LEAVES, PLANKS, GLASS,
        BRICK, COAL, IRON, GOLD, DIAMOND, SNOW, WATER, CACTUS, BEDROCK, WOOL_R, WOOL_B,
@@ -55,16 +51,9 @@ static const BI BT[NB] = {
  {K(30,15,50),K(26,12,44),K(22,10,40),120},        /* OBSIDIAN */
 };
 
-/* ---------- mundo por chunks ---------- */
-typedef struct { int cx, cz; uint8_t b[CS][WY][CS]; uint8_t top[CS][CS]; } Chunk;
-/* tabla de 16x16 casillas: la casilla de un chunk es (cx&15, cz&15).
-   Los chunks cargados nunca estan separados mas de 16, asi que no chocan. */
-static Chunk *CH[16][16];
+static uint8_t W[WX][WY][WZ];
+static uint8_t TOP[WX][WZ];
 static uint32_t SEED = 1337;
-
-typedef struct { int x, z; uint8_t y, b; } Ed;
-static Ed ED[EMAX];
-static int ned = 0;
 
 static inline uint32_t hsh(int x, int y, int z) {
   uint32_t h = (uint32_t)x * 374761393u + (uint32_t)y * 668265263u + (uint32_t)z * 2147483647u + SEED * 911u;
@@ -80,60 +69,25 @@ static float noise2(float x, float z) {
   return a + (b - a) * fx + (c - a) * fz + (a - b - c + d) * fx * fz;
 }
 
-static inline Chunk *chunk_at(int cx, int cz) {
-  Chunk *c = CH[cz & 15][cx & 15];
-  return (c && c->cx == cx && c->cz == cz) ? c : NULL;
-}
-/* bloque direccionable = altura valida y chunk cargado */
-static inline int inb(int x, int y, int z) { return y >= 0 && y < WY && chunk_at(x >> 4, z >> 4) != NULL; }
+static inline int inb(int x, int y, int z) { return x >= 0 && x < WX && y >= 0 && y < WY && z >= 0 && z < WZ; }
 static inline int get(int x, int y, int z) {
   if (y < 0) return BEDROCK;
   if (y >= WY) return AIR;
-  Chunk *c = chunk_at(x >> 4, z >> 4);
-  if (!c) return BEDROCK;                    /* zona sin cargar = pared */
-  return c->b[x & 15][y][z & 15];
+  if (x < 0 || x >= WX || z < 0 || z >= WZ) return BEDROCK;
+  return W[x][y][z];
 }
 static inline int solid(int b) { return b != AIR && b != WATER; }
-static int topy(int x, int z) {
-  Chunk *c = chunk_at(x >> 4, z >> 4);
-  return c ? c->top[x & 15][z & 15] : 0;
-}
-static void coltopc(Chunk *c, int lx, int lz) {
-  int y = WY - 1; while (y > 0 && c->b[lx][y][lz] == AIR) y--; c->top[lx][lz] = y;
-}
-static void record_edit(int x, int y, int z, int b) {
-  for (int i = 0; i < ned; i++) if (ED[i].x == x && ED[i].z == z && ED[i].y == y) { ED[i].b = b; return; }
-  if (ned < EMAX) { ED[ned].x = x; ED[ned].y = y; ED[ned].z = z; ED[ned].b = b; ned++; }
-}
-static void setb(int x, int y, int z, int b) {
-  if (!inb(x, y, z)) return;
-  Chunk *c = chunk_at(x >> 4, z >> 4);
-  c->b[x & 15][y][z & 15] = b; coltopc(c, x & 15, z & 15);
-  record_edit(x, y, z, b);
-}
+static void coltop(int x, int z) { int y = WY - 1; while (y > 0 && W[x][y][z] == AIR) y--; TOP[x][z] = y; }
+static void setb(int x, int y, int z, int b) { if (!inb(x, y, z)) return; W[x][y][z] = b; coltop(x, z); }
 
-/* altura y tipo de superficie de una columna (sin necesitar el chunk) */
-static void colinfo(int x, int z, int *oh, int *otop) {
-  float n = noise2(x * .045f, z * .045f) * .62f + noise2(x * .11f, z * .11f) * .28f + noise2(x * .3f, z * .3f) * .10f;
-  int h = 4 + (int)(n * 17); if (h > WY - 8) h = WY - 8;
-  float bio = noise2(x * .018f + 40, z * .018f + 40);
-  int top = GRASS;
-  if (h <= SEA + 1 || bio < .33f) top = SAND; else if (bio > .72f || h > 17) top = SNOW;
-  *oh = h; *otop = top;
-}
-
-static void gen_chunk(int cx, int cz) {
-  Chunk *old = CH[cz & 15][cx & 15];
-  if (old) { free(old); CH[cz & 15][cx & 15] = NULL; }
-  Chunk *c = (Chunk *)calloc(1, sizeof(Chunk));
-  if (!c) return;
-  c->cx = cx; c->cz = cz;
-  int x0 = cx * CS, z0 = cz * CS;
-  int H[CS][CS], TP[CS][CS];
-  /* terreno */
-  for (int lx = 0; lx < CS; lx++) for (int lz = 0; lz < CS; lz++) {
-    int x = x0 + lx, z = z0 + lz, h, top;
-    colinfo(x, z, &h, &top); H[lx][lz] = h; TP[lx][lz] = top;
+static void gen(void) {
+  memset(W, 0, sizeof W);
+  for (int x = 0; x < WX; x++) for (int z = 0; z < WZ; z++) {
+    float n = noise2(x * .045f, z * .045f) * .62f + noise2(x * .11f, z * .11f) * .28f + noise2(x * .3f, z * .3f) * .10f;
+    int h = 4 + (int)(n * 17); if (h > WY - 8) h = WY - 8;
+    float bio = noise2(x * .018f + 40, z * .018f + 40);
+    int top = GRASS;
+    if (h <= SEA + 1 || bio < .33f) top = SAND; else if (bio > .72f || h > 17) top = SNOW;
     for (int y = 0; y <= h; y++) {
       int b;
       if (y == 0) b = BEDROCK;
@@ -146,66 +100,41 @@ static void gen_chunk(int cx, int cz) {
         else if (y < 5 && r > .995f) b = OBSIDIAN;
       } else if (y < h) b = (top == SAND) ? ((y < h - 1) ? SANDSTONE : SAND) : DIRT;
       else b = top;
-      c->b[lx][y][lz] = b;
+      W[x][y][z] = b;
     }
-    for (int y = h + 1; y <= SEA; y++) c->b[lx][y][lz] = WATER;
+    for (int y = h + 1; y <= SEA; y++) W[x][y][z] = WATER;
   }
-  /* cuevas: 3 posibles por casilla de 16x16, se miran las 9 casillas vecinas */
-  for (int gz = cz - 1; gz <= cz + 1; gz++) for (int gx = cx - 1; gx <= cx + 1; gx++) for (int k = 0; k < 3; k++) {
-    uint32_t hh = hsh(gx, 200 + k, gz);
-    if ((hh & 255) > 165) continue;
-    int ccx = gx * CS + (int)((hh >> 8) & 15), ccz = gz * CS + (int)((hh >> 12) & 15);
-    uint32_t h2 = hsh(gx, 300 + k, gz);
-    int ccy = 3 + (int)(h2 % 10), r = 2 + (int)((h2 >> 8) & 1);
-    for (int dx = -r; dx <= r; dx++) for (int dz = -r; dz <= r; dz++) {
-      int x = ccx + dx, z = ccz + dz;
-      if (x < x0 || x >= x0 + CS || z < z0 || z >= z0 + CS) continue;
-      int lx = x - x0, lz = z - z0, yt = H[lx][lz] > SEA ? H[lx][lz] : SEA;
-      for (int dy = -r; dy <= r; dy++) {
-        int y = ccy + dy;
-        if (dx * dx + dy * dy + dz * dz > r * r || y < 1 || y >= WY) continue;
-        if (y >= yt - 3) continue;
-        int b = c->b[lx][y][lz];
-        if (b != BEDROCK && b != WATER) c->b[lx][y][lz] = AIR;
-      }
+  for (int x = 0; x < WX; x++) for (int z = 0; z < WZ; z++) coltop(x, z);
+  srand(SEED);
+  for (int i = 0; i < 70; i++) { /* cuevas */
+    int cx = rand() % WX, cy = 3 + rand() % 10, cz = rand() % WZ, r = 2 + rand() % 2;
+    for (int dx = -r; dx <= r; dx++) for (int dy = -r; dy <= r; dy++) for (int dz = -r; dz <= r; dz++) {
+      int x = cx + dx, y = cy + dy, z = cz + dz;
+      if (dx * dx + dy * dy + dz * dz > r * r || !inb(x, y, z) || y < 1) continue;
+      if (y >= TOP[x][z] - 3) continue;
+      if (W[x][y][z] != BEDROCK && W[x][y][z] != WATER) W[x][y][z] = AIR;
     }
   }
-  /* arboles / cactus / torres: se miran 2 bloques fuera del chunk porque las hojas cruzan el borde */
-  for (int x = x0 - 2; x < x0 + CS + 2; x++) for (int z = z0 - 2; z < z0 + CS + 2; z++) {
-    float r99 = rnd(x, 99, z), r55 = rnd(x, 55, z), r77 = rnd(x, 77, z);
-    if (!(r99 < .012f || r55 < .01f || r77 < .0012f)) continue;
-    int in = x >= x0 && x < x0 + CS && z >= z0 && z < z0 + CS, h, top;
-    if (in) { h = H[x - x0][z - z0]; top = TP[x - x0][z - z0]; } else colinfo(x, z, &h, &top);
-    if (h <= SEA) continue;
-    int tree = (top == GRASS && r99 < .012f) || (top == SNOW && r99 < .005f);
-    if (tree) {
+  for (int x = 3; x < WX - 3; x++) for (int z = 3; z < WZ - 3; z++) {
+    int y = TOP[x][z], b = W[x][y][z];
+    if ((b == GRASS && rnd(x, 99, z) < .012f) || (b == SNOW && rnd(x, 99, z) < .005f)) { /* arboles */
       int th = 4 + (hsh(x, 3, z) & 1);
       for (int ly = th - 1; ly <= th + 1; ly++) {
-        int r = (ly > th) ? 1 : 2, y = h + 1 + ly;
-        if (y >= WY) continue;
+        int r = (ly > th) ? 1 : 2;
         for (int dx = -r; dx <= r; dx++) for (int dz = -r; dz <= r; dz++) {
           if (r == 2 && abs(dx) == 2 && abs(dz) == 2) continue;
-          int wx = x + dx - x0, wz = z + dz - z0;
-          if (wx < 0 || wx >= CS || wz < 0 || wz >= CS) continue;
-          if (c->b[wx][y][wz] == AIR) c->b[wx][y][wz] = LEAVES;
+          if (y + 1 + ly < WY && W[x + dx][y + 1 + ly][z + dz] == AIR) W[x + dx][y + 1 + ly][z + dz] = LEAVES;
         }
       }
-      if (in) for (int ly = 0; ly < th + 1 && h + 1 + ly < WY; ly++) c->b[x - x0][h + 1 + ly][z - z0] = LOG;
-    } else if (top == SAND && r55 < .01f) {
-      if (in) { int ch = 1 + (hsh(x, 5, z) % 3); for (int ly = 1; ly <= ch && h + ly < WY; ly++) c->b[x - x0][h + ly][z - z0] = CACTUS; }
-    } else if (top == GRASS && r77 < .0012f) {
-      if (in) for (int ly = 1; ly <= 3; ly++) c->b[x - x0][h + ly][z - z0] = (ly == 3) ? WOOL_R : BRICK;
+      for (int ly = 0; ly < th + 1 && y + 1 + ly < WY; ly++) W[x][y + 1 + ly][z] = LOG;
+    } else if (b == SAND && y > SEA && rnd(x, 55, z) < .01f) { /* cactus */
+      int ch = 1 + (hsh(x, 5, z) % 3);
+      for (int ly = 1; ly <= ch && y + ly < WY; ly++) W[x][y + ly][z] = CACTUS;
+    } else if (b == GRASS && rnd(x, 77, z) < .0012f) { /* mini torre de ladrillo y lana */
+      for (int ly = 1; ly <= 3; ly++) W[x][y + ly][z] = (ly == 3) ? WOOL_R : BRICK;
     }
   }
-  /* cambios hechos por los jugadores antes de que se descargara */
-  for (int i = 0; i < ned; i++) if ((ED[i].x >> 4) == cx && (ED[i].z >> 4) == cz) c->b[ED[i].x & 15][ED[i].y][ED[i].z & 15] = ED[i].b;
-  for (int lx = 0; lx < CS; lx++) for (int lz = 0; lz < CS; lz++) coltopc(c, lx, lz);
-  CH[cz & 15][cx & 15] = c;
-}
-
-static void ensure_area(int wx, int wz) {
-  int cx = wx >> 4, cz = wz >> 4;
-  for (int dz = -1; dz <= 1; dz++) for (int dx = -1; dx <= 1; dx++) if (!chunk_at(cx + dx, cz + dz)) gen_chunk(cx + dx, cz + dz);
+  for (int x = 0; x < WX; x++) for (int z = 0; z < WZ; z++) coltop(x, z);
 }
 
 /* ---------- camara y render ---------- */
@@ -214,6 +143,7 @@ typedef struct { float x, y, z, u, v; } V3;
 typedef struct { float x, y, w, u, v; } V2;
 static pvr_poly_hdr_t HDR, HDRT;
 static uint32_t OARGB = 0;
+static int g_tex = 0;
 static float SKY[3] = {.5f, .7f, 1.f};
 static float LIGHT = 1.0f, HUDZ = 100.0f;
 
@@ -341,23 +271,23 @@ static void tface(const Cam *c, int x, int y, int z, int f, int t, float br) {
     float uu = (f < 2) ? cz : cx, vv = (f == 2 || f == 3) ? cz : 1 - cy;
     uv[i][0] = u0 + uu * du; uv[i][1] = v0 + vv * dv;
   }
+  if (!g_tex) { const uint8_t *col = (f == 2) ? BT[t].t : (f == 3) ? BT[t].b : BT[t].s; poly(c, q, NULL, col[0] / 255.f * br, col[1] / 255.f * br, col[2] / 255.f * br); return; }
   poly(c, q, uv, br, br, br);
 }
 
 static void draw_world(const Cam *c, int R) {
-  int px = (int)floorf(c->x), pz = (int)floorf(c->z);
-  int x0 = px - R, x1 = px + R, z0 = pz - R, z1 = pz + R;
+  int px = (int)c->x, pz = (int)c->z;
+  int x0 = px - R < 0 ? 0 : px - R, x1 = px + R >= WX ? WX - 1 : px + R;
+  int z0 = pz - R < 0 ? 0 : pz - R, z1 = pz + R >= WZ ? WZ - 1 : pz + R;
   for (int x = x0; x <= x1; x++) for (int z = z0; z <= z1; z++) {
     int dd = (x - px) * (x - px) + (z - pz) * (z - pz);
     if (dd > R * R) continue;
-    Chunk *ch = chunk_at(x >> 4, z >> 4);
-    if (!ch) continue;
     if (c->cp > 0.6f) { float zz = (x + .5f - c->x) * c->sy + (z + .5f - c->z) * c->cy; if (zz < -2.5f) continue; }
-    int lx = x & 15, lz = z & 15, yt = ch->top[lx][lz];
+    int yt = TOP[x][z];
     float fg = (sqrtf((float)dd) - R * .55f) / (R * .45f); if (fg < 0) fg = 0; if (fg > 1) fg = 1;
     OARGB = PVR_PACK_COLOR(1.0f, SKY[0] * fg, SKY[1] * fg, SKY[2] * fg);
     for (int y = 0; y <= yt; y++) {
-      int b = ch->b[lx][y][lz]; if (!b) continue;
+      int b = W[x][y][z]; if (!b) continue;
       float v = .90f + .10f * ((hsh(x, y, z) & 255) / 255.f);
       for (int f = 0; f < 6; f++) {
         int nb = get(x + DX[f], y + DY[f], z + DZ[f]);
@@ -375,7 +305,7 @@ typedef struct {
   uint32_t pb; int pl, pr;
 } P;
 typedef struct { int alive; float x, y, z, vy, hp, cd, hurt; } Z;
-static P Pl[2]; static int g_np = 1, g_surv = 0, g_ctl = 0, g_started = 0; static Z Zs[8];
+static P Pl[2]; static int g_np = 1, g_surv = 0, g_ctl = 0; static Z Zs[8];
 static float g_time = 60;
 static float spx, spz;
 
@@ -422,12 +352,8 @@ static int player_in_cell(int x, int y, int z) {
   return 0;
 }
 static void respawn(P *p, int i, int clear) {
-  int x, z;
-  if (g_np == 2 && g_started) { /* en 2 jugadores reaparece junto al otro para no separarse */
-    P *o = &Pl[1 - i]; x = (int)floorf(o->x) + (i ? 2 : -2); z = (int)floorf(o->z);
-  } else { x = (int)spx + i * 2; z = (int)spz; }
-  ensure_area(x, z);
-  p->x = x + .5f; p->z = z + .5f; p->y = topy(x, z) + 1.5f; p->vy = 0; p->hp = 10; p->fly = 0;
+  int x = (int)spx + i * 2, z = (int)spz;
+  p->x = x + .5f; p->z = z + .5f; p->y = TOP[x][z] + 1.5f; p->vy = 0; p->hp = 10; p->fly = 0;
   if (clear) memset(p->inv, 0, sizeof p->inv);
 }
 static void craft(P *p) {
@@ -527,13 +453,10 @@ static void upd_zombies(float dt) {
   spt += dt;
   if (g_surv && LIGHT < .5f && spt > 2.f && cnt < 2 + 2 * g_np) {
     spt = 0; P *t = &Pl[rand() % g_np];
-    int x = (int)floorf(t->x) + (rand() % 25) - 12, z = (int)floorf(t->z) + (rand() % 25) - 12;
-    if (abs(x - (int)floorf(t->x)) + abs(z - (int)floorf(t->z)) > 9) {
-      Chunk *ch = chunk_at(x >> 4, z >> 4);
-      if (ch) {
-        int y = ch->top[x & 15][z & 15];
-        if (solid(ch->b[x & 15][y][z & 15])) for (int i = 0; i < 8; i++) if (!Zs[i].alive) { Zs[i] = (Z){1, x + .5f, y + 1.1f, z + .5f, 0, 6, 1, 0}; break; }
-      }
+    int x = (int)t->x + (rand() % 25) - 12, z = (int)t->z + (rand() % 25) - 12;
+    if (x > 1 && x < WX - 1 && z > 1 && z < WZ - 1 && abs(x - (int)t->x) + abs(z - (int)t->z) > 9) {
+      int y = TOP[x][z];
+      if (solid(get(x, y, z))) for (int i = 0; i < 8; i++) if (!Zs[i].alive) { Zs[i] = (Z){1, x + .5f, y + 1.1f, z + .5f, 0, 6, 1, 0}; break; }
     }
   }
   for (int i = 0; i < 8; i++) {
@@ -550,26 +473,6 @@ static void upd_zombies(float dt) {
     if (LIGHT > .8f) e->hp -= dt * 1.5f;
     if (e->hp <= 0 || bd > 50) e->alive = 0;
   }
-}
-
-/* ---------- carga y descarga de chunks (maximo 1 generado por cuadro) ---------- */
-static void stream(void) {
-  int pcx[2], pcz[2];
-  for (int i = 0; i < g_np; i++) { pcx[i] = ((int)floorf(Pl[i].x)) >> 4; pcz[i] = ((int)floorf(Pl[i].z)) >> 4; }
-  for (int sz = 0; sz < 16; sz++) for (int sx = 0; sx < 16; sx++) {
-    Chunk *c = CH[sz][sx]; if (!c) continue;
-    int keep = 0;
-    for (int i = 0; i < g_np; i++) if (abs(c->cx - pcx[i]) <= UNLR && abs(c->cz - pcz[i]) <= UNLR) keep = 1;
-    if (!keep) { free(c); CH[sz][sx] = NULL; }
-  }
-  int bx = 0, bz = 0, bs = 1 << 30;
-  for (int i = 0; i < g_np; i++) for (int dz = -LOADR; dz <= LOADR; dz++) for (int dx = -LOADR; dx <= LOADR; dx++) {
-    int cx = pcx[i] + dx, cz = pcz[i] + dz;
-    if (chunk_at(cx, cz)) continue;
-    int s = dx * dx + dz * dz;
-    if (s < bs) { bs = s; bx = cx; bz = cz; }
-  }
-  if (bs != (1 << 30)) gen_chunk(bx, bz);
 }
 
 /* ---------- HUD ---------- */
@@ -638,82 +541,80 @@ static cont_state_t *pad(int i) {
   return d ? (cont_state_t *)maple_dev_status(d) : NULL;
 }
 static void menu(void) {
-  int sel = 0; uint32_t pb = 0;
+  int sel = 0, warm = 90; uint32_t pb = 0;
   vid_set_mode(DM_640x480, PM_RGB565);
   for (;;) {
     cont_state_t *st = pad(0); uint32_t b = st ? st->buttons : 0, pr = b & ~pb; pb = b;
-    if (pr & CONT_DPAD_DOWN) sel = (sel + 1) % 3;
-    if (pr & CONT_DPAD_UP) sel = (sel + 2) % 3;
-    if (pr & (CONT_DPAD_LEFT | CONT_DPAD_RIGHT)) { if (sel == 0) g_surv ^= 1; else if (sel == 1) g_np = 3 - g_np; else g_ctl ^= 1; }
+    if (warm > 0) { warm--; pr = 0; }
+    if (pr & CONT_DPAD_DOWN) sel = (sel + 1) % 4;
+    if (pr & CONT_DPAD_UP) sel = (sel + 3) % 4;
+    if (pr & (CONT_DPAD_LEFT | CONT_DPAD_RIGHT)) { if (sel == 0) g_surv ^= 1; else if (sel == 1) g_np = 3 - g_np; else if (sel == 2) g_ctl ^= 1; else g_tex ^= 1; }
     if (pr & (CONT_A | CONT_START)) break;
     vid_waitvbl(); vid_clear(10, 25, 70);
     bfont_draw_str(vram_s + 60 * 640 + 200, 640, 0, "MINICRAFT DREAMCAST");
-    bfont_draw_str(vram_s + 90 * 640 + 220, 640, 0, "MUNDO INFINITO");
     bfont_draw_str(vram_s + 140 * 640 + 120, 640, 0, sel == 0 ? "> MODO:" : "  MODO:");
     bfont_draw_str(vram_s + 140 * 640 + 260, 640, 0, g_surv ? "SURVIVAL" : "CREATIVO");
     bfont_draw_str(vram_s + 180 * 640 + 120, 640, 0, sel == 1 ? "> JUGADORES:" : "  JUGADORES:");
     bfont_draw_str(vram_s + 180 * 640 + 300, 640, 0, g_np == 1 ? "1" : "2 (PANTALLA DIVIDIDA)");
     bfont_draw_str(vram_s + 220 * 640 + 120, 640, 0, sel == 2 ? "> CONTROL:" : "  CONTROL:");
     bfont_draw_str(vram_s + 220 * 640 + 260, 640, 0, g_ctl ? "CON STICK" : "SOLO CRUCETA");
-    bfont_draw_str(vram_s + 280 * 640 + 60, 640, 0, "ARRIBA/ABAJO: OPCION  IZQ/DER: CAMBIAR  A: JUGAR");
+    bfont_draw_str(vram_s + 260 * 640 + 120, 640, 0, sel == 3 ? "> GRAFICOS:" : "  GRAFICOS:");
+    bfont_draw_str(vram_s + 260 * 640 + 280, 640, 0, g_tex ? "TEXTURAS (PRUEBA)" : "SIMPLES (SEGURO)");
+    bfont_draw_str(vram_s + 300 * 640 + 60, 640, 0, "ARRIBA/ABAJO: OPCION  IZQ/DER: CAMBIAR  A: JUGAR");
     if (g_ctl) {
-      bfont_draw_str(vram_s + 330 * 640 + 60, 640, 0, "STICK MOVER  CRUCETA MIRAR  A SALTAR");
-      bfont_draw_str(vram_s + 360 * 640 + 60, 640, 0, "X ROMPER  B PONER  L/R BLOQUE  Y CRAFTEAR");
+      bfont_draw_str(vram_s + 340 * 640 + 60, 640, 0, "STICK MOVER  CRUCETA MIRAR  A SALTAR");
+      bfont_draw_str(vram_s + 370 * 640 + 60, 640, 0, "X ROMPER  B PONER  L/R BLOQUE  Y CRAFTEAR");
     } else {
-      bfont_draw_str(vram_s + 330 * 640 + 60, 640, 0, "CRUCETA MOVER  R+CRUCETA MIRAR  A SALTAR");
-      bfont_draw_str(vram_s + 360 * 640 + 60, 640, 0, "X ROMPER  B PONER  Y SIG.BLOQUE  L ANT.BLOQUE");
-      bfont_draw_str(vram_s + 390 * 640 + 60, 640, 0, "START CRAFTEAR  L+R REAPARECER");
+      bfont_draw_str(vram_s + 340 * 640 + 60, 640, 0, "CRUCETA MOVER  R+CRUCETA MIRAR  A SALTAR");
+      bfont_draw_str(vram_s + 370 * 640 + 60, 640, 0, "X ROMPER  B PONER  Y SIG.BLOQUE  L ANT.BLOQUE");
+      bfont_draw_str(vram_s + 400 * 640 + 60, 640, 0, "START CRAFTEAR  L+R REAPARECER");
     }
   }
 }
 
+static void say(int line, const char *t) {
+  bfont_draw_str(vram_s + (120 + line * 34) * 640 + 100, 640, 0, t);
+  for (int i = 0; i < 40; i++) vid_waitvbl();
+}
+
 int main(int argc, char **argv) {
   menu();
-  /* punto de aparicion: cerca del origen, en tierra firme (se calcula sin cargar chunks) */
-  { int found = 0; spx = 0; spz = 0;
-    for (int r = 0; r < 60 && !found; r++) for (int dx = -r; dx <= r && !found; dx++) for (int dz = -r; dz <= r && !found; dz++) {
+  vid_clear(10, 25, 70);
+  say(0, "1. GENERANDO MUNDO...");
+  gen();
+  say(1, "2. MUNDO LISTO");
+  if (g_tex) { say(2, "3. CREANDO TEXTURAS..."); maketex(); say(3, "4. TEXTURAS LISTAS"); }
+  { int found = 0; for (int r = 0; r < 40 && !found; r++) for (int dx = -r; dx <= r && !found; dx++) for (int dz = -r; dz <= r && !found; dz++) {
       if (abs(dx) != r && abs(dz) != r) continue;
-      int h, t, h2; colinfo(dx, dz, &h, &t); colinfo(dx + 2, dz, &h2, &t);
-      if (h > SEA + 1 && h2 > SEA + 1) { spx = dx; spz = dz; found = 1; } } }
-  g_started = 0;
+      int x = WX / 2 + dx, z = WZ / 2 + dz;
+      if (TOP[x][z] > SEA + 1 && solid(W[x][TOP[x][z]][z]) && TOP[x + 2][z] > SEA + 1) { spx = x; spz = z; found = 1; } }
+    if (!found) { spx = WX / 2; spz = WZ / 2; } }
   for (int i = 0; i < 2; i++) { memset(&Pl[i], 0, sizeof(P)); respawn(&Pl[i], i, 1); Pl[i].yaw = 0; Pl[i].sel = g_surv ? 0 : GRASS; }
-  g_started = 1;
-  for (int dz = -LOADR; dz <= LOADR; dz++) for (int dx = -LOADR; dx <= LOADR; dx++) {
-    int cx = ((int)floorf(Pl[0].x) >> 4) + dx, cz = ((int)floorf(Pl[0].z) >> 4) + dz;
-    if (!chunk_at(cx, cz)) gen_chunk(cx, cz);
-  }
+  say(4, "5. INICIANDO VIDEO...");
   pvr_init_defaults();
   pvr_poly_cxt_t cxt; pvr_poly_cxt_col(&cxt, PVR_LIST_OP_POLY); cxt.gen.culling = PVR_CULLING_NONE; pvr_poly_compile(&HDR, &cxt);
-  maketex(); pvr_ptr_t tex = pvr_mem_malloc(256 * 128 * 2); pvr_txr_load(TX, tex, 256 * 128 * 2);
-  pvr_poly_cxt_txr(&cxt, PVR_LIST_OP_POLY, PVR_TXRFMT_RGB565 | PVR_TXRFMT_NONTWIDDLED, 256, 128, tex, PVR_FILTER_NEAREST);
-  cxt.gen.culling = PVR_CULLING_NONE; cxt.gen.specular = 1; pvr_poly_compile(&HDRT, &cxt);
-  /* distancia de dibujo adaptativa segun la velocidad real */
-  int Rmin = g_np == 1 ? 6 : 5, Rmax = g_np == 1 ? 14 : 11, R = g_np == 1 ? 12 : 9;
-  float ema = .02f; int fr = 0, bad = 0, good = 0;
+  pvr_ptr_t tex = NULL;
+  if (g_tex) tex = pvr_mem_malloc(256 * 128 * 2);
+  if (tex) {
+    pvr_txr_load(TX, tex, 256 * 128 * 2);
+    pvr_poly_cxt_txr(&cxt, PVR_LIST_OP_POLY, PVR_TXRFMT_RGB565 | PVR_TXRFMT_NONTWIDDLED, 256, 128, tex, PVR_FILTER_NEAREST);
+    cxt.gen.culling = PVR_CULLING_NONE; cxt.gen.specular = 1; pvr_poly_compile(&HDRT, &cxt);
+  } else { g_tex = 0; HDRT = HDR; }
   uint64_t last = timer_ms_gettime64();
   for (;;) {
     uint64_t nowms = timer_ms_gettime64(); float dt = (nowms - last) / 1000.f; last = nowms;
-    if (dt > .25f) dt = .25f;
-    ema = ema * .93f + dt * .07f;
-    if (++fr >= 60) {
-      fr = 0;
-      if (ema > .036f) { bad++; good = 0; } else if (ema < .0185f) { good++; bad = 0; } else { good = 0; bad = 0; }
-      if (bad >= 2 && R > Rmin) { R--; bad = 0; }
-      if (good >= 5 && R < Rmax) { R++; good = 0; }
-    }
     if (dt < .016f) dt = .016f; if (dt > .1f) dt = .1f;
     g_time += dt;
     float ph = sinf(g_time * 2 * PI / 240.f);
     LIGHT = .55f + .5f * ph; if (LIGHT < .22f) LIGHT = .22f; if (LIGHT > 1) LIGHT = 1;
     for (int i = 0; i < g_np; i++) upd_player(&Pl[i], pad(i), dt, g_time);
-    stream();
     upd_zombies(dt);
     float k = (LIGHT - .22f) / .78f;
     SKY[0] = .02f + .43f * k; SKY[1] = .03f + .69f * k; SKY[2] = .08f + .92f * k;
     pvr_set_bg_color(SKY[0], SKY[1], SKY[2]);
     pvr_wait_ready(); pvr_scene_begin(); pvr_list_begin(PVR_LIST_OP_POLY);
     pvr_prim(&HDR, sizeof(HDR)); HUDZ = 100.f;
-    for (int i = 0; i < g_np; i++) render_view(i, R);
+    for (int i = 0; i < g_np; i++) render_view(i, g_np == 1 ? 12 : 9);
     pvr_list_finish(); pvr_scene_finish();
   }
   return 0;
