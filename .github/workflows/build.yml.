@@ -35,12 +35,24 @@ jobs:
       - name: Compilar juego
         run: |
           cd /opt/toolchains/dc/kos && source environ.sh && cd $GITHUB_WORKSPACE && make
+      - name: Verificar arranque (start debe estar en 8c010000)
+        run: |
+          source /opt/toolchains/dc/kos/environ.sh
+          echo "KOS_START=$KOS_START"
+          START=$(sh-elf-nm minicraft.elf | grep -w start | head -1 | awk '{print $1}')
+          echo "start = $START"
+          if [ "$START" != "8c010000" ]; then
+            echo "ERROR: el arranque NO esta al inicio, el juego se quedaria en el logo de Dreamcast"
+            sh-elf-nm -n minicraft.elf | head -15
+            exit 1
+          fi
       - name: mkdcdisc
         run: |
           git clone https://gitlab.com/simulant/mkdcdisc.git /tmp/mkdcdisc
           cd /tmp/mkdcdisc && meson setup builddir && meson compile -C builddir
       - name: Crear CDI
         run: |
+          source /opt/toolchains/dc/kos/environ.sh
           /tmp/mkdcdisc/builddir/mkdcdisc -e minicraft.elf -o minicraft.cdi -n "MINICRAFT"
       - uses: actions/upload-artifact@v4
         with:
