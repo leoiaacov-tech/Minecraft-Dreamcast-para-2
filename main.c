@@ -139,23 +139,25 @@ static void gen(void) {
 
 /* ---------- camara y render ---------- */
 typedef struct { float x, y, z, cy, sy, cp, sp, vx, vy, vw, vh, f; } Cam;
-typedef struct { float x, y, z; } V3;
-typedef struct { float x, y, w; } V2;
-static pvr_poly_hdr_t HDR;
+typedef struct { float x, y, z, u, v; } V3;
+typedef struct { float x, y, w, u, v; } V2;
+static pvr_poly_hdr_t HDR, HDRT;
+static uint32_t OARGB = 0;
+static float SKY[3] = {.5f, .7f, 1.f};
 static float LIGHT = 1.0f, HUDZ = 100.0f;
 
 static V3 xf(const Cam *c, float wx, float wy, float wz) {
   float dx = wx - c->x, dy = wy - c->y, dz = wz - c->z;
   float cx = dx * c->cy - dz * c->sy, z0 = dx * c->sy + dz * c->cy;
-  V3 r; r.x = cx; r.y = dy * c->cp - z0 * c->sp; r.z = dy * c->sp + z0 * c->cp; return r;
+  V3 r; r.u = 0; r.v = 0; r.x = cx; r.y = dy * c->cp - z0 * c->sp; r.z = dy * c->sp + z0 * c->cp; return r;
 }
 static void sub(const V2 *p, int n, float r, float g, float b) {
-  pvr_vertex_t v; v.u = 0; v.v = 0; v.argb = PVR_PACK_COLOR(1.0f, r, g, b); v.oargb = 0;
+  pvr_vertex_t v; v.argb = PVR_PACK_COLOR(1.0f, r, g, b); v.oargb = OARGB;
   int lo = 1, hi = n - 1, idx;
   for (int k = 0; k < n; k++) {
     if (k == 0) idx = 0; else if (k & 1) idx = lo++; else idx = hi--;
     v.flags = (k == n - 1) ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
-    v.x = p[idx].x; v.y = p[idx].y; v.z = p[idx].w;
+    v.x = p[idx].x; v.y = p[idx].y; v.z = p[idx].w; v.u = p[idx].u / p[idx].w; v.v = p[idx].v / p[idx].w;
     pvr_prim(&v, sizeof(v));
   }
 }
@@ -166,22 +168,22 @@ static int clip2d(const V2 *in, int n, V2 *out, int ax, float bd, int sg) {
     float pv = ((ax ? p.y : p.x) - bd) * sg, qv = ((ax ? q.y : q.x) - bd) * sg;
     int pi = pv >= 0, qi = qv >= 0;
     if (pi) out[m++] = p;
-    if (pi != qi) { float t = pv / (pv - qv); V2 r; r.x = p.x + (q.x - p.x) * t; r.y = p.y + (q.y - p.y) * t; r.w = p.w + (q.w - p.w) * t; out[m++] = r; }
+    if (pi != qi) { float t = pv / (pv - qv); V2 r; r.x = p.x + (q.x - p.x) * t; r.y = p.y + (q.y - p.y) * t; r.w = p.w + (q.w - p.w) * t; r.u = p.u + (q.u - p.u) * t; r.v = p.v + (q.v - p.v) * t; out[m++] = r; }
   }
   return m;
 }
-static void poly(const Cam *c, float q[4][3], float r, float g, float b) {
+static void poly(const Cam *c, float q[4][3], const float uv[4][2], float r, float g, float b) {
   V3 cv[4], a[8]; int n = 0;
-  for (int i = 0; i < 4; i++) cv[i] = xf(c, q[i][0], q[i][1], q[i][2]);
+  for (int i = 0; i < 4; i++) { cv[i] = xf(c, q[i][0], q[i][1], q[i][2]); cv[i].u = uv ? uv[i][0] : 0; cv[i].v = uv ? uv[i][1] : 0; }
   for (int i = 0; i < 4; i++) {
     V3 p = cv[i], s = cv[(i + 1) & 3];
     int pin = p.z >= NEAR, sin_ = s.z >= NEAR;
     if (pin) a[n++] = p;
-    if (pin != sin_) { float t = (NEAR - p.z) / (s.z - p.z); V3 m = { p.x + (s.x - p.x) * t, p.y + (s.y - p.y) * t, NEAR }; a[n++] = m; }
+    if (pin != sin_) { float t = (NEAR - p.z) / (s.z - p.z); V3 m = { p.x + (s.x - p.x) * t, p.y + (s.y - p.y) * t, NEAR, p.u + (s.u - p.u) * t, p.v + (s.v - p.v) * t }; a[n++] = m; }
   }
   if (n < 3) return;
   V2 s1[8], b1[16], b2[16];
-  for (int i = 0; i < n; i++) { s1[i].x = c->vx + c->vw * .5f + a[i].x / a[i].z * c->f; s1[i].y = c->vy + c->vh * .5f - a[i].y / a[i].z * c->f; s1[i].w = 1.0f / a[i].z; }
+  for (int i = 0; i < n; i++) { s1[i].x = c->vx + c->vw * .5f + a[i].x / a[i].z * c->f; s1[i].y = c->vy + c->vh * .5f - a[i].y / a[i].z * c->f; s1[i].w = 1.0f / a[i].z; s1[i].u = a[i].u * s1[i].w; s1[i].v = a[i].v * s1[i].w; }
   float x0 = c->vx, x1 = c->vx + c->vw, y0 = c->vy, y1 = c->vy + c->vh;
   n = clip2d(s1, n, b1, 0, x0, 1); if (n < 3) return;
   n = clip2d(b1, n, b2, 0, x1, -1); if (n < 3) return;
@@ -200,10 +202,75 @@ static void box_face(const Cam *c, float ox, float oy, float oz, float sx, float
   float q[4][3];
   for (int i = 0; i < 4; i++) { q[i][0] = ox + FV[f][i][0] * sx; q[i][1] = oy + FV[f][i][1] * sy; q[i][2] = oz + FV[f][i][2] * sz; }
   float s = SH[f] * LIGHT;
-  poly(c, q, r * s, g * s, b * s);
+  poly(c, q, NULL, r * s, g * s, b * s);
 }
 static void box(const Cam *c, float ox, float oy, float oz, float sx, float sy, float sz, int R, int G, int B) {
   for (int f = 0; f < 6; f++) box_face(c, ox, oy, oz, sx, sy, sz, f, R / 255.f, G / 255.f, B / 255.f);
+}
+
+/* ---------- texturas generadas por codigo (atlas 256x128, tiles 16x16) ---------- */
+static uint16_t TX[128 * 256] __attribute__((aligned(32)));
+static inline uint16_t p565(int r, int g, int b) {
+  if (r < 0) r = 0; if (r > 255) r = 255; if (g < 0) g = 0; if (g > 255) g = 255; if (b < 0) b = 0; if (b > 255) b = 255;
+  return (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+}
+static void maketex(void) {
+  for (int t = 1; t < NB; t++) for (int k = 0; k < 3; k++) {
+    int idx = t * 3 + k, tx0 = (idx & 15) * 16, ty0 = (idx >> 4) * 16;
+    const uint8_t *bc = k == 0 ? BT[t].t : k == 2 ? BT[t].b : BT[t].s;
+    for (int y = 0; y < 16; y++) for (int x = 0; x < 16; x++) {
+      int r = bc[0], g = bc[1], b = bc[2];
+      uint32_t h = hsh(x + t * 31, y + k * 17, t);
+      int nz = (int)(h & 31) - 16, dk = 0;
+      switch (t) {
+        case GRASS: if (k == 1) { if (y < 3 + (int)((h >> 8) & 1)) { r = 90; g = 170; b = 60; } } else if (k == 0 && ((h >> 6) & 7) == 0) g += 25; break;
+        case SNOW: if (k == 1 && y >= 4 + (int)((h >> 8) & 1)) { r = 115; g = 85; b = 55; } break;
+        case STONE: if ((h & 63) == 0) dk = 28; break;
+        case COBBLE: if (x % 8 == 0 || (y + (x / 8) * 4) % 8 == 0) dk = 40; break;
+        case BRICK: if (y % 4 == 3 || (x + ((y / 4) % 2) * 4) % 8 == 7) { r = 190; g = 185; b = 175; nz /= 2; } break;
+        case PLANKS: if (y % 4 == 3) dk = 40; if ((x + (y / 4) * 5) % 16 == 0) dk = 30; break;
+        case LOG:
+          if (k == 1) { if (x % 4 < 2) dk = 18; if ((h & 15) == 0) dk = 35; }
+          else { int dx = x - 8, dy = y - 8, d = (int)sqrtf(dx * dx + dy * dy + .5f); if (d % 3 == 0) dk = 22; if (d > 6) { r = 95; g = 70; b = 40; } }
+          break;
+        case LEAVES: if ((h & 7) < 2) dk = 40; else if ((h & 7) == 7) dk = -20; break;
+        case COAL: case IRON: case GOLD: case DIAMOND: {
+          r = 125; g = 125; b = 125;
+          if ((hsh((x & ~1) + t * 7, y & ~1, t + k) & 7) < 3) {
+            if (t == COAL) { r = 45; g = 45; b = 48; } else if (t == IRON) { r = 215; g = 170; b = 140; } else { r = bc[0]; g = bc[1]; b = bc[2]; }
+          }
+        } break;
+        case GLASS:
+          if (x == 0 || y == 0 || x == 15 || y == 15) { r = 235; g = 250; b = 255; }
+          else if ((x == y || x == y + 1) && x < 7) { r = 245; g = 252; b = 255; } else nz = 0;
+          break;
+        case WATER: if (((x + y * 2 + (int)((h >> 10) & 3)) % 8) < 2) { r += 30; g += 40; b += 30; } break;
+        case CACTUS:
+          if (k == 1) { if (x % 5 == 2) dk = 25; if ((h & 31) == 0) { r = 230; g = 230; b = 200; } }
+          else if (x == 0 || y == 0 || x == 15 || y == 15) dk = 25;
+          break;
+        case WOOL_R: case WOOL_B: if ((x + y) & 1) dk = 14; break;
+        case OBSIDIAN: if ((h & 31) == 0) { r += 50; g += 25; b += 90; } break;
+        case BEDROCK: nz *= 2; break;
+        case SANDSTONE: if (k == 1 && y % 5 == 4) dk = 18; break;
+        default: break;
+      }
+      int m = nz / 2 - dk;
+      TX[(ty0 + y) * 256 + tx0 + x] = p565(r + m, g + m, b + m);
+    }
+  }
+}
+static void tface(const Cam *c, int x, int y, int z, int f, int t, float br) {
+  int idx = t * 3 + (f == 2 ? 0 : f == 3 ? 2 : 1);
+  float u0 = (idx & 15) / 16.f + .003f, v0 = (idx >> 4) / 8.f + .003f, du = 1 / 16.f - .006f, dv = 1 / 8.f - .006f;
+  float q[4][3], uv[4][2];
+  for (int i = 0; i < 4; i++) {
+    int cx = FV[f][i][0], cy = FV[f][i][1], cz = FV[f][i][2];
+    q[i][0] = x + cx; q[i][1] = y + cy; q[i][2] = z + cz;
+    float uu = (f < 2) ? cz : cx, vv = (f == 2 || f == 3) ? cz : 1 - cy;
+    uv[i][0] = u0 + uu * du; uv[i][1] = v0 + vv * dv;
+  }
+  poly(c, q, uv, br, br, br);
 }
 
 static void draw_world(const Cam *c, int R) {
@@ -215,14 +282,15 @@ static void draw_world(const Cam *c, int R) {
     if (dd > R * R) continue;
     if (c->cp > 0.6f) { float zz = (x + .5f - c->x) * c->sy + (z + .5f - c->z) * c->cy; if (zz < -2.5f) continue; }
     int yt = TOP[x][z];
+    float fg = (sqrtf((float)dd) - R * .55f) / (R * .45f); if (fg < 0) fg = 0; if (fg > 1) fg = 1;
+    OARGB = PVR_PACK_COLOR(1.0f, SKY[0] * fg, SKY[1] * fg, SKY[2] * fg);
     for (int y = 0; y <= yt; y++) {
       int b = W[x][y][z]; if (!b) continue;
-      float v = .93f + .14f * ((hsh(x, y, z) & 255) / 255.f);
+      float v = .90f + .10f * ((hsh(x, y, z) & 255) / 255.f);
       for (int f = 0; f < 6; f++) {
         int nb = get(x + DX[f], y + DY[f], z + DZ[f]);
         if (!(nb == AIR || (nb == WATER && b != WATER) || (nb == GLASS && b != GLASS))) continue;
-        const uint8_t *col = (f == 2) ? BT[b].t : (f == 3) ? BT[b].b : BT[b].s;
-        box_face(c, (float)x, (float)y, (float)z, 1, 1, 1, f, col[0] / 255.f * v, col[1] / 255.f * v, col[2] / 255.f * v);
+        tface(c, x, y, z, f, b, v * SH[f] * LIGHT * (1.f - fg));
       }
     }
   }
@@ -235,7 +303,7 @@ typedef struct {
   uint32_t pb; int pl, pr;
 } P;
 typedef struct { int alive; float x, y, z, vy, hp, cd, hurt; } Z;
-static P Pl[2]; static int g_np = 1, g_surv = 0; static Z Zs[8];
+static P Pl[2]; static int g_np = 1, g_surv = 0, g_ctl = 0; static Z Zs[8];
 static float g_time = 60;
 static float spx, spz;
 
@@ -310,35 +378,48 @@ static int hit_zombie(P *p) {
 static void upd_player(P *p, cont_state_t *st, float dt, float now) {
   if (!st) return;
   uint32_t b = st->buttons, pr = b & ~p->pb; p->pb = b;
-  if (b & CONT_DPAD_LEFT) p->yaw -= 2.2f * dt;
-  if (b & CONT_DPAD_RIGHT) p->yaw += 2.2f * dt;
-  if (b & CONT_DPAD_UP) p->pitch += 1.5f * dt;
-  if (b & CONT_DPAD_DOWN) p->pitch -= 1.5f * dt;
+  int look = g_ctl ? 1 : (st->rtrig > 140);
+  if (look) {
+    if (b & CONT_DPAD_LEFT) p->yaw -= 2.2f * dt;
+    if (b & CONT_DPAD_RIGHT) p->yaw += 2.2f * dt;
+    if (b & CONT_DPAD_UP) p->pitch += 1.5f * dt;
+    if (b & CONT_DPAD_DOWN) p->pitch -= 1.5f * dt;
+  }
   if (p->pitch > 1.4f) p->pitch = 1.4f; if (p->pitch < -1.4f) p->pitch = -1.4f;
   float fy = abs(st->joyy) > 14 ? -st->joyy / 128.f : 0, sx = abs(st->joyx) > 14 ? st->joyx / 128.f : 0;
+  if (!g_ctl && !look) {
+    if (b & CONT_DPAD_UP) fy = 1; else if (b & CONT_DPAD_DOWN) fy = -1;
+    if (b & CONT_DPAD_RIGHT) sx = 1; else if (b & CONT_DPAD_LEFT) sx = -1;
+  }
   int inw = get((int)floorf(p->x), (int)floorf(p->y + .3f), (int)floorf(p->z)) == WATER;
   float spd = p->fly ? 9.f : inw ? 2.5f : 4.3f, sy = sinf(p->yaw), cy = cosf(p->yaw);
   float mx = (fy * sy + sx * cy) * spd, mz = (fy * cy - sx * sy) * spd;
   if ((pr & CONT_A) && !g_surv) { if (now - p->lastA < .3f) { p->fly = !p->fly; p->vy = 0; } p->lastA = now; }
-  if (p->fly) p->vy = ((b & CONT_A) ? 7.f : 0) - ((b & CONT_Y) ? 7.f : 0);
+  if (p->fly) p->vy = ((b & CONT_A) ? 7.f : 0) - ((g_ctl ? (b & CONT_Y) : (st->ltrig > 140)) ? 7.f : 0);
   else {
     p->vy -= 28.f * dt; if (p->vy < -40) p->vy = -40;
     if (inw) { if (b & CONT_A) p->vy = 3.2f; else if (p->vy < -2.5f) p->vy = -2.5f; }
     else if ((b & CONT_A) && p->on) p->vy = 8.6f;
   }
-  float land; int blk;
+  float land, ox = p->x, oz = p->z; int blk;
   move_body(&p->x, &p->y, &p->z, &p->vy, mx, mz, dt, &p->on, &land, &blk);
+  if (g_np == 2) { /* limite de distancia entre jugadores: 20 bloques */
+    P *o = &Pl[p == &Pl[0]]; float dx = p->x - o->x, dz = p->z - o->z, odx = ox - o->x, odz = oz - o->z;
+    if (dx * dx + dz * dz > 400.f && odx * odx + odz * odz < dx * dx + dz * dz) { p->x = ox; p->z = oz; }
+  }
   if (g_surv && land > 14) p->hp -= (land - 13) * .45f;
   if (p->fly && p->on) p->fly = 0;
   /* seleccion */
   int lt = st->ltrig > 140, rt = st->rtrig > 140;
-  if (lt && !p->pl) p->sel = stepsel(p, p->sel ? p->sel : 1, -1);
-  if (rt && !p->pr) p->sel = stepsel(p, p->sel ? p->sel : 0, 1);
+  int prv, nxt, both = (lt && rt) && !(p->pl && p->pr);
+  if (g_ctl) { prv = lt && !p->pl; nxt = rt && !p->pr; } else { prv = lt && !p->pl && !p->fly && !rt; nxt = (pr & CONT_Y) != 0; }
+  if (prv) p->sel = stepsel(p, p->sel ? p->sel : 1, -1);
+  if (nxt) p->sel = stepsel(p, p->sel ? p->sel : 0, 1);
   p->pl = lt; p->pr = rt;
   if (!p->sel) p->sel = g_surv ? 0 : GRASS;
   if (g_surv && p->sel && p->inv[p->sel] == 0) p->sel = stepsel(p, p->sel, 1);
-  if ((pr & CONT_Y) && g_surv) craft(p);
-  if (pr & CONT_START) respawn(p, p == &Pl[1], 0);
+  if ((g_ctl ? (pr & CONT_Y) : (pr & CONT_START)) && g_surv) craft(p);
+  if (g_ctl ? (pr & CONT_START) : both) respawn(p, p == &Pl[1], 0);
   /* interaccion */
   int hx, hy, hz, qx, qy, qz, bt = ray(p, &hx, &hy, &hz, &qx, &qy, &qz), mob = 0;
   if ((pr & CONT_X) && g_surv) mob = hit_zombie(p);
@@ -449,7 +530,7 @@ static void render_view(int i, int R) {
   c.cy = cosf(p->yaw); c.sy = sinf(p->yaw); c.cp = cosf(p->pitch); c.sp = sinf(p->pitch);
   c.vx = 0; c.vw = 640;
   if (g_np == 1) { c.vy = 0; c.vh = 480; c.f = 400; } else { c.vy = i ? 242 : 0; c.vh = 238; c.f = 290; }
-  draw_world(&c, R); draw_entities(&c, i); hud(&c, p);
+  pvr_prim(&HDRT, sizeof(HDRT)); draw_world(&c, R); pvr_prim(&HDR, sizeof(HDR)); OARGB = 0; draw_entities(&c, i); hud(&c, p);
 }
 
 /* ---------- menu y main ---------- */
@@ -462,8 +543,9 @@ static void menu(void) {
   vid_set_mode(DM_640x480, PM_RGB565);
   for (;;) {
     cont_state_t *st = pad(0); uint32_t b = st ? st->buttons : 0, pr = b & ~pb; pb = b;
-    if (pr & (CONT_DPAD_UP | CONT_DPAD_DOWN)) sel ^= 1;
-    if (pr & (CONT_DPAD_LEFT | CONT_DPAD_RIGHT)) { if (sel == 0) g_surv ^= 1; else g_np = 3 - g_np; }
+    if (pr & CONT_DPAD_DOWN) sel = (sel + 1) % 3;
+    if (pr & CONT_DPAD_UP) sel = (sel + 2) % 3;
+    if (pr & (CONT_DPAD_LEFT | CONT_DPAD_RIGHT)) { if (sel == 0) g_surv ^= 1; else if (sel == 1) g_np = 3 - g_np; else g_ctl ^= 1; }
     if (pr & (CONT_A | CONT_START)) break;
     vid_waitvbl(); vid_clear(10, 25, 70);
     bfont_draw_str(vram_s + 60 * 640 + 200, 640, 0, "MINICRAFT DREAMCAST");
@@ -471,8 +553,17 @@ static void menu(void) {
     bfont_draw_str(vram_s + 140 * 640 + 260, 640, 0, g_surv ? "SURVIVAL" : "CREATIVO");
     bfont_draw_str(vram_s + 180 * 640 + 120, 640, 0, sel == 1 ? "> JUGADORES:" : "  JUGADORES:");
     bfont_draw_str(vram_s + 180 * 640 + 300, 640, 0, g_np == 1 ? "1" : "2 (PANTALLA DIVIDIDA)");
-    bfont_draw_str(vram_s + 260 * 640 + 120, 640, 0, "ARRIBA/ABAJO: OPCION  IZQ/DER: CAMBIAR");
-    bfont_draw_str(vram_s + 300 * 640 + 120, 640, 0, "A o START: JUGAR");
+    bfont_draw_str(vram_s + 220 * 640 + 120, 640, 0, sel == 2 ? "> CONTROL:" : "  CONTROL:");
+    bfont_draw_str(vram_s + 220 * 640 + 260, 640, 0, g_ctl ? "CON STICK" : "SOLO CRUCETA");
+    bfont_draw_str(vram_s + 280 * 640 + 60, 640, 0, "ARRIBA/ABAJO: OPCION  IZQ/DER: CAMBIAR  A: JUGAR");
+    if (g_ctl) {
+      bfont_draw_str(vram_s + 330 * 640 + 60, 640, 0, "STICK MOVER  CRUCETA MIRAR  A SALTAR");
+      bfont_draw_str(vram_s + 360 * 640 + 60, 640, 0, "X ROMPER  B PONER  L/R BLOQUE  Y CRAFTEAR");
+    } else {
+      bfont_draw_str(vram_s + 330 * 640 + 60, 640, 0, "CRUCETA MOVER  R+CRUCETA MIRAR  A SALTAR");
+      bfont_draw_str(vram_s + 360 * 640 + 60, 640, 0, "X ROMPER  B PONER  Y SIG.BLOQUE  L ANT.BLOQUE");
+      bfont_draw_str(vram_s + 390 * 640 + 60, 640, 0, "START CRAFTEAR  L+R REAPARECER");
+    }
   }
 }
 
@@ -487,6 +578,9 @@ int main(int argc, char **argv) {
   for (int i = 0; i < 2; i++) { memset(&Pl[i], 0, sizeof(P)); respawn(&Pl[i], i, 1); Pl[i].yaw = 0; Pl[i].sel = g_surv ? 0 : GRASS; }
   pvr_init_defaults();
   pvr_poly_cxt_t cxt; pvr_poly_cxt_col(&cxt, PVR_LIST_OP_POLY); cxt.gen.culling = PVR_CULLING_NONE; pvr_poly_compile(&HDR, &cxt);
+  maketex(); pvr_ptr_t tex = pvr_mem_malloc(256 * 128 * 2); pvr_txr_load(TX, tex, 256 * 128 * 2);
+  pvr_poly_cxt_txr(&cxt, PVR_LIST_OP_POLY, PVR_TXRFMT_RGB565 | PVR_TXRFMT_NONTWIDDLED, 256, 128, tex, PVR_FILTER_NEAREST);
+  cxt.gen.culling = PVR_CULLING_NONE; cxt.gen.specular = 1; pvr_poly_compile(&HDRT, &cxt);
   uint64_t last = timer_ms_gettime64();
   for (;;) {
     uint64_t nowms = timer_ms_gettime64(); float dt = (nowms - last) / 1000.f; last = nowms;
@@ -497,7 +591,8 @@ int main(int argc, char **argv) {
     for (int i = 0; i < g_np; i++) upd_player(&Pl[i], pad(i), dt, g_time);
     upd_zombies(dt);
     float k = (LIGHT - .22f) / .78f;
-    pvr_set_bg_color(.02f + .43f * k, .03f + .69f * k, .08f + .92f * k);
+    SKY[0] = .02f + .43f * k; SKY[1] = .03f + .69f * k; SKY[2] = .08f + .92f * k;
+    pvr_set_bg_color(SKY[0], SKY[1], SKY[2]);
     pvr_wait_ready(); pvr_scene_begin(); pvr_list_begin(PVR_LIST_OP_POLY);
     pvr_prim(&HDR, sizeof(HDR)); HUDZ = 100.f;
     for (int i = 0; i < g_np; i++) render_view(i, g_np == 1 ? 12 : 9);
